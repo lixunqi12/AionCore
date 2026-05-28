@@ -4,7 +4,7 @@ use crate::agent_task::AgentInstance;
 use crate::factory::AgentFactoryDeps;
 use crate::factory::acp_assembler::{WorkspaceInfo, assemble_acp_params};
 use crate::factory::context::FactoryContext;
-use crate::manager::acp::{AcpAgentManager, CatalogForwarder};
+use crate::manager::acp::{AcpAgentManager, CatalogForwarder, initial_codex_mode, sync_codex_config_for_mode};
 use crate::types::BuildTaskOptions;
 use agent_client_protocol::schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio};
 use aionui_api_types::{AcpBuildExtra, SessionMcpServer, SessionMcpTransport};
@@ -117,6 +117,8 @@ pub(super) async fn build(
         cwd,
     };
     let session_snapshot = deps.acp_agent_service.load_snapshot_state(&ctx.conversation_id).await;
+    let codex_mode = initial_codex_mode(&meta, &config, session_snapshot.as_ref());
+    sync_codex_config_for_mode(&meta, &codex_mode)?;
 
     // Load user-configured MCP servers from the DB so they reach
     // ACP `session/new` mcpServers payload. Without this the agent

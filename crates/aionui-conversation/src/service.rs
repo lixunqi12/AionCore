@@ -179,6 +179,15 @@ impl ConversationService {
             .get_task(conversation_id)
             .ok_or_else(|| AppError::NotFound(format!("No active agent for conversation '{conversation_id}'")))
     }
+
+    pub(crate) fn broadcast_confirmation_removed(&self, conversation_id: &str, confirmation_id: &str) {
+        let payload = serde_json::json!({
+            "conversation_id": conversation_id,
+            "id": confirmation_id,
+        });
+        self.broadcaster
+            .broadcast(WebSocketMessage::new("confirmation.remove", payload));
+    }
 }
 
 // ── Conversation CRUD ───────────────────────────────────────────────

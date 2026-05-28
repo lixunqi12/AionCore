@@ -298,13 +298,23 @@ impl AgentInstance {
     /// Check whether an action is auto-approved in this session.
     pub fn check_approval(&self, action: &str, command_type: Option<&str>) -> bool {
         match self {
-            Self::Acp(_) => false,
+            Self::Acp(m) => m.check_approval(action, command_type),
             Self::Aionrs(m) => m.check_approval(action, command_type),
             Self::OpenClaw(m) => m.check_approval(action, command_type),
             Self::Nanobot(_) => false,
             Self::Remote(m) => m.check_approval(action, command_type),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.check_approval(action, command_type),
+        }
+    }
+
+    /// Auto-confirm pending permissions when the active agent mode allows it.
+    pub fn auto_confirm_pending(&self) -> Vec<String> {
+        match self {
+            Self::Acp(m) => m.auto_confirm_pending(),
+            Self::Aionrs(_) | Self::OpenClaw(_) | Self::Nanobot(_) | Self::Remote(_) => Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(_) => Vec::new(),
         }
     }
 
