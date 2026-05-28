@@ -31,7 +31,14 @@ impl ConversationService {
         if req.mode.trim().is_empty() {
             return Err(AppError::BadRequest("mode must not be empty".into()));
         }
-        self.task(conversation_id)?.set_mode(&req.mode).await
+        let agent = self.task(conversation_id)?;
+        agent.set_mode(&req.mode).await?;
+
+        for confirmation_id in agent.auto_confirm_pending() {
+            self.broadcast_confirmation_removed(conversation_id, &confirmation_id);
+        }
+
+        Ok(())
     }
 
     // ── Model ───────────────────────────────────────────────────────

@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CodexSandboxMode {
+    ReadOnly,
     WorkspaceWrite,
     DangerFullAccess,
 }
@@ -14,6 +15,7 @@ pub(super) enum CodexSandboxMode {
 impl CodexSandboxMode {
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
             Self::DangerFullAccess => "danger-full-access",
         }
@@ -29,7 +31,8 @@ pub(super) enum CodexSandboxSyncOutcome {
 
 pub(super) fn sandbox_mode_for_requested_mode(mode: Option<&str>) -> CodexSandboxMode {
     match mode.map(str::trim) {
-        Some("full-access" | "yoloNoSandbox") => CodexSandboxMode::DangerFullAccess,
+        Some("read-only") => CodexSandboxMode::ReadOnly,
+        Some("full-access" | "yolo" | "yoloNoSandbox") => CodexSandboxMode::DangerFullAccess,
         _ => CodexSandboxMode::WorkspaceWrite,
     }
 }
@@ -248,9 +251,14 @@ mod tests {
 
     #[test]
     fn non_full_access_modes_map_to_workspace_write() {
-        for mode in [None, Some(""), Some("auto"), Some("read-only"), Some("default")] {
+        for mode in [None, Some(""), Some("auto"), Some("default")] {
             assert_eq!(sandbox_mode_for_requested_mode(mode).as_str(), "workspace-write");
         }
+    }
+
+    #[test]
+    fn read_only_maps_to_read_only() {
+        assert_eq!(sandbox_mode_for_requested_mode(Some("read-only")).as_str(), "read-only");
     }
 
     #[test]

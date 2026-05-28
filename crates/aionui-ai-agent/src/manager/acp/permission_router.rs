@@ -2,6 +2,7 @@ use crate::agent_runtime::AgentRuntime;
 use crate::protocol::acp::{PermissionDecision, PermissionRequest};
 use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
 use aionui_common::Confirmation;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -33,6 +34,8 @@ pub struct PermissionRouter {
     pending_permissions: StdMutex<HashMap<String, PendingPermission>>,
     /// Whether a graceful shutdown is in progress.
     closing: AtomicBool,
+    /// Whether all ACP permission requests should be accepted without UI.
+    auto_approve_all: AtomicBool,
 }
 
 impl PermissionRouter {
@@ -42,6 +45,7 @@ impl PermissionRouter {
             permission_rx: Mutex::new(permission_rx),
             pending_permissions: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            auto_approve_all: AtomicBool::new(false),
         }
     }
 
@@ -65,10 +69,10 @@ impl PermissionRouter {
 
                 let call_id = perm_req.request.tool_call.tool_call_id.to_string();
 
-                // Auto-approve team MCP tools without user interaction.
-                if is_auto_approve_tool(&perm_req.request) {
+                // Auto-approve full-access Codex requests and trusted team MCP tools.
+                if this.auto_approve_all.load(Ordering::Acquire) || is_auto_approve_tool(&perm_req.request) {
                     let _ = perm_req.response_tx.send(PermissionDecision::Selected {
-                        option_id: "allow_always".into(),
+                        option_id: auto_option_id_from_request(&perm_req.request),
                     });
                     continue;
                 }
@@ -115,6 +119,42 @@ impl PermissionRouter {
             .values()
             .map(|pending| pending.confirmation.clone())
             .collect()
+    }
+
+    /// Enable or disable unconditional permission approval for this session.
+    pub fn set_auto_approve_all(&self, enabled: bool) {
+        self.auto_approve_all.store(enabled, Ordering::Release);
+    }
+
+    /// Whether unconditional permission approval is active.
+    pub fn auto_approve_all(&self) -> bool {
+        self.auto_approve_all.load(Ordering::Acquire)
+    }
+
+    /// Resolve all currently pending permissions with their first allow/proceed option.
+    pub fn auto_confirm_pending(&self, conversation_id: &str) -> Vec<String> {
+        if !self.auto_approve_all() {
+            return Vec::new();
+        }
+
+        let pending_items: Vec<(String, PendingPermission)> =
+            self.pending_permissions.lock().unwrap().drain().collect();
+        let mut confirmed_ids = Vec::with_capacity(pending_items.len());
+
+        for (call_id, pending) in pending_items {
+            let option_id = auto_option_id_from_confirmation(&pending.confirmation);
+            let confirmation_id = pending.confirmation.id.clone();
+            if pending
+                .responder
+                .send(PermissionDecision::Selected { option_id })
+                .is_ok()
+            {
+                debug!(conversation_id = %conversation_id, call_id, "ACP permission auto-confirmed");
+                confirmed_ids.push(confirmation_id);
+            }
+        }
+
+        confirmed_ids
     }
 
     /// Resolve a pending permission request with the user's selected option.
@@ -179,6 +219,61 @@ impl PermissionRouter {
 fn is_auto_approve_tool(request: &agent_client_protocol::schema::RequestPermissionRequest) -> bool {
     let title = request.tool_call.fields.title.as_deref().unwrap_or("");
     AUTO_APPROVE_PREFIXES.iter().any(|prefix| title.starts_with(prefix))
+}
+
+fn auto_option_id_from_request(request: &agent_client_protocol::schema::RequestPermissionRequest) -> String {
+    let mut first = None;
+    let mut allow_candidate = None;
+
+    for option in &request.options {
+        let option_id = option.option_id.to_string();
+        first.get_or_insert_with(|| option_id.clone());
+
+        let haystack = format!("{} {} {:?}", option_id, option.name, option.kind).to_ascii_lowercase();
+        if haystack.contains("allow_always") || haystack.contains("always_allow") {
+            return option_id;
+        }
+        if allow_candidate.is_none() && (haystack.contains("allow") || haystack.contains("proceed")) {
+            allow_candidate = Some(option_id);
+        }
+    }
+
+    allow_candidate.or(first).unwrap_or_else(|| "allow_always".to_owned())
+}
+
+fn auto_option_id_from_confirmation(confirmation: &Confirmation) -> String {
+    let mut first = None;
+    let mut allow_candidate = None;
+
+    for option in &confirmation.options {
+        let Some(value) = confirmation_option_id(&option.value) else {
+            continue;
+        };
+        first.get_or_insert_with(|| value.clone());
+
+        let haystack = format!("{} {}", value, option.label).to_ascii_lowercase();
+        if haystack.contains("allow_always") || haystack.contains("always_allow") {
+            return value;
+        }
+        if allow_candidate.is_none() && (haystack.contains("allow") || haystack.contains("proceed")) {
+            allow_candidate = Some(value);
+        }
+    }
+
+    allow_candidate.or(first).unwrap_or_else(|| "allow_always".to_owned())
+}
+
+fn confirmation_option_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(v) => Some(v.clone()),
+        Value::Object(map) => map
+            .get("option_id")
+            .or_else(|| map.get("optionId"))
+            .or_else(|| map.get("value"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +363,64 @@ mod tests {
         router.cancel_all();
 
         assert!(router.get_confirmations().is_empty());
+    }
+
+    #[test]
+    fn auto_confirm_pending_uses_allow_option_and_removes_confirmation() {
+        let (_tx, rx) = mpsc::channel(1);
+        let router = PermissionRouter::new(rx);
+        router.set_auto_approve_all(true);
+        let (response_tx, mut response_rx) = oneshot::channel();
+        router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
+
+        let ids = router.auto_confirm_pending("conv-1");
+
+        assert_eq!(ids, vec!["tool-1"]);
+        assert!(router.get_confirmations().is_empty());
+        assert!(matches!(
+            response_rx.try_recv(),
+            Ok(PermissionDecision::Selected { option_id }) if option_id == "allow_once"
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_approve_all_resolves_request_without_emitting_confirmation() {
+        let (permission_tx, permission_rx) = mpsc::channel(1);
+        let router = Arc::new(PermissionRouter::new(permission_rx));
+        router.set_auto_approve_all(true);
+        let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
+        let mut event_rx = runtime.subscribe();
+        router.start(runtime);
+
+        let request = RequestPermissionRequest::new(
+            "session-1",
+            SdkToolCallUpdate::new(
+                "tool-1",
+                ToolCallUpdateFields::new()
+                    .title("Write file")
+                    .kind(SdkToolKind::Edit)
+                    .raw_input(json!({ "description": "Write /tmp/current_time.txt" })),
+            ),
+            vec![PermissionOption::new(
+                "allow_once",
+                "Yes, proceed",
+                SdkPermissionOptionKind::AllowOnce,
+            )],
+        );
+        let (response_tx, mut response_rx) = oneshot::channel();
+
+        permission_tx
+            .send(PermissionRequest { request, response_tx })
+            .await
+            .expect("permission request should be accepted");
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(router.get_confirmations().is_empty());
+        assert!(event_rx.try_recv().is_err());
+        assert!(matches!(
+            response_rx.try_recv(),
+            Ok(PermissionDecision::Selected { option_id }) if option_id == "allow_once"
+        ));
     }
 
     #[tokio::test]

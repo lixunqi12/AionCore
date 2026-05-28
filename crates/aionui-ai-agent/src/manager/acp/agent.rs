@@ -6,6 +6,7 @@ use crate::capability::skill_manager::AcpSkillManager;
 use crate::factory::acp_assembler::AcpSessionParams;
 use crate::manager::acp::{
     AcpSession, AcpSessionEvent, ModelIdentityReminderHook, PermissionRouter, SessionNewPreludeHook,
+    codex_mode_uses_auto_approval, sync_codex_config_for_mode,
 };
 use crate::manager::process_registry::{register_session_process, unregister_agent_process};
 use crate::protocol::acp::AcpProtocol;
@@ -291,6 +292,11 @@ impl AcpAgentManager {
         );
 
         let session = AcpSession::new(initial_mode, initial_model, initial_config);
+        permission_router.set_auto_approve_all(
+            session
+                .desired_mode()
+                .is_some_and(|mode| codex_mode_uses_auto_approval(&params.metadata, mode)),
+        );
 
         let pipeline = PromptPipeline::new(vec![
             Arc::new(SessionNewPreludeHook),
@@ -387,6 +393,10 @@ impl AcpAgentManager {
         }
         codex_sandbox::sync_for_agent(&self.params.metadata, Some(&normalized_mode)).await;
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
+        sync_codex_config_for_mode(&self.params.metadata, &normalized_mode)?;
+
+        let auto_approve = codex_mode_uses_auto_approval(&self.params.metadata, &normalized_mode);
+        self.permission_router.set_auto_approve_all(auto_approve);
 
         // Write desired — the aggregate root's legitimate intent write-point.
         {
@@ -752,6 +762,17 @@ impl AcpAgentManager {
     /// confirmation API.
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
         self.permission_router.get_confirmations()
+    }
+
+    /// Whether ACP permissions are being auto-approved for this session.
+    pub fn check_approval(&self, _action: &str, _command_type: Option<&str>) -> bool {
+        self.permission_router.auto_approve_all()
+    }
+
+    /// Auto-confirm pending ACP permissions when the current mode allows it.
+    pub fn auto_confirm_pending(&self) -> Vec<String> {
+        self.permission_router
+            .auto_confirm_pending(&self.params.conversation_id)
     }
 
     /// Submit a permission response for a pending tool call. ACP confirms
