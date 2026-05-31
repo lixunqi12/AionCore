@@ -238,7 +238,26 @@ pub async fn list_available_skills(paths: &SkillPaths) -> Result<Vec<SkillListIt
         skills.insert(item.name.clone(), item);
     }
 
-    // 2. User custom skills (higher priority, overrides builtin)
+    // 2. Shared external skills (Codex/global agent skill roots).
+    for source in common_skill_source_paths() {
+        if let Ok(entries) = scan_skill_dirs(&source.path).await {
+            for item in entries {
+                skills.insert(
+                    item.name.clone(),
+                    SkillListItem {
+                        name: item.name,
+                        description: item.description,
+                        location: item.path,
+                        relative_location: None,
+                        is_custom: true,
+                        source: SkillSource::Custom,
+                    },
+                );
+            }
+        }
+    }
+
+    // 3. AionUi user custom skills (highest priority, overrides shared/builtin)
     if let Ok(entries) = scan_skill_dirs(&paths.user_skills_dir).await {
         for item in entries {
             skills.insert(
@@ -672,11 +691,80 @@ fn resolve_skill_source_path(paths: &SkillPaths, name: &str) -> Option<PathBuf> 
     if user.is_dir() {
         return Some(user);
     }
+    for source in common_skill_source_paths() {
+        let skill = source.path.join(name);
+        if skill.is_dir() {
+            return Some(skill);
+        }
+    }
     let cron = paths.cron_skills_dir.join(name);
     if cron.is_dir() {
         return Some(cron);
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommonSkillSourcePath {
+    name: String,
+    path: PathBuf,
+    source: String,
+}
+
+fn common_skill_source_paths() -> Vec<CommonSkillSourcePath> {
+    if cfg!(test) && std::env::var("AIONUI_TEST_ENABLE_COMMON_SKILL_PATHS").is_err() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    if let Some(home) = dirs::home_dir() {
+        for (name, rel_path, slug) in COMMON_SKILL_DIRS {
+            push_common_skill_source(&mut result, &mut seen, name, home.join(rel_path), slug);
+        }
+    }
+
+    if let Ok(path) = std::env::var("AIONUI_SHARED_SKILLS_DIR")
+        && !path.trim().is_empty()
+    {
+        push_common_skill_source(
+            &mut result,
+            &mut seen,
+            "Shared Agent Skills",
+            PathBuf::from(path),
+            "shared-agent-skills",
+        );
+    }
+
+    #[cfg(windows)]
+    push_common_skill_source(
+        &mut result,
+        &mut seen,
+        "Shared Agent Skills",
+        PathBuf::from(r"F:\AI_tool\agent-skills"),
+        "shared-agent-skills",
+    );
+
+    result
+}
+
+fn push_common_skill_source(
+    result: &mut Vec<CommonSkillSourcePath>,
+    seen: &mut std::collections::HashSet<String>,
+    name: &str,
+    path: PathBuf,
+    source: &str,
+) {
+    let key = path.to_string_lossy().to_lowercase();
+    if !seen.insert(key) {
+        return;
+    }
+    result.push(CommonSkillSourcePath {
+        name: name.to_owned(),
+        path,
+        source: source.to_owned(),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -699,22 +787,14 @@ pub struct NamedPath {
 ///
 /// Returns paths that actually exist on the filesystem.
 pub async fn detect_common_skill_paths() -> Vec<NamedPath> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-
-    let mut result = Vec::new();
-    for (name, rel_path, _slug) in COMMON_SKILL_DIRS {
-        let full_path = home.join(rel_path);
-        if full_path.exists() {
-            result.push(NamedPath {
-                name: (*name).to_string(),
-                path: full_path.to_string_lossy().into_owned(),
-            });
-        }
-    }
-
-    result
+    common_skill_source_paths()
+        .into_iter()
+        .filter(|source| source.path.exists())
+        .map(|source| NamedPath {
+            name: source.name,
+            path: source.path.to_string_lossy().into_owned(),
+        })
+        .collect()
 }
 
 /// An external skill source with discovered skills.
@@ -743,23 +823,18 @@ fn custom_source_slug(path: &str) -> String {
 /// The returned list preserves deterministic `source` slugs — see
 /// [`ExternalSkillSource::source`] for the contract.
 pub async fn detect_and_count_external_skills(custom_paths: &[NamedPath]) -> Vec<ExternalSkillSource> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-
     let mut sources = Vec::new();
 
     // 1. Common paths (iterate the constant table so we keep the per-entry slug).
-    for (name, rel_path, slug) in COMMON_SKILL_DIRS {
-        let full_path = home.join(rel_path);
-        if !full_path.exists() {
+    for source in common_skill_source_paths() {
+        if !source.path.exists() {
             continue;
         }
-        if let Ok(skills) = scan_skill_dirs(&full_path).await {
+        if let Ok(skills) = scan_skill_dirs(&source.path).await {
             sources.push(ExternalSkillSource {
-                name: (*name).to_string(),
-                path: full_path.to_string_lossy().into_owned(),
-                source: (*slug).to_string(),
+                name: source.name,
+                path: source.path.to_string_lossy().into_owned(),
+                source: source.source,
                 skill_count: skills.len(),
                 skills,
             });

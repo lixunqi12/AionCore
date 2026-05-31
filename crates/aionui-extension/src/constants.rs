@@ -103,6 +103,7 @@ pub const SKILLS_MARKET_PATH: &str = "https://github.com/AionUI/aionui-skills";
 ///   the renderer as `ExternalSkillSourceResponse.source`. Used as a
 ///   React key and `data-testid` suffix in `SkillsHubSettings.tsx`.
 pub const COMMON_SKILL_DIRS: &[(&str, &str, &str)] = &[
+    ("Codex Skills", ".codex/skills", "codex"),
     ("Claude Skills", ".claude/skills", "claude"),
     ("Gemini Skills", ".gemini/skills", "gemini"),
     ("Agents", ".agents", "agents"),

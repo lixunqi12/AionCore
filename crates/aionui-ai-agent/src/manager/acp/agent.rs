@@ -2,7 +2,7 @@ use crate::agent_runtime::AgentRuntime;
 use crate::capability::PromptCtx;
 use crate::capability::cli_process::CliAgentProcess;
 use crate::capability::prompt_pipeline::PromptPipeline;
-use crate::capability::skill_manager::AcpSkillManager;
+use crate::capability::skill_manager::{AcpSkillManager, prepare_first_message_with_skills_index};
 use crate::factory::acp_assembler::AcpSessionParams;
 use crate::manager::acp::{
     AcpSession, AcpSessionEvent, ModelIdentityReminderHook, PermissionRouter, SessionNewPreludeHook,
@@ -553,7 +553,7 @@ impl AcpAgentManager {
         let sid = self.ensure_session_opened().await?;
         self.runtime.reset_for_new_turn(ConversationStatus::Running);
 
-        let content = {
+        let mut content = {
             let mut s = self.session.write().await;
             let mut ctx = PromptCtx {
                 session: &mut s,
@@ -565,6 +565,18 @@ impl AcpAgentManager {
             self.commit_session_changes(&mut s).await;
             transformed
         };
+
+        if !data.inject_skills.is_empty() {
+            let skill_index = self.skill_manager.discover_by_names(&data.inject_skills).await;
+            if !skill_index.is_empty() {
+                content = prepare_first_message_with_skills_index(&content, &skill_index, None);
+                info!(
+                    conversation_id = %self.params.conversation_id,
+                    skills = ?data.inject_skills,
+                    "Injected explicit per-turn skill index"
+                );
+            }
+        }
 
         let data = SendMessageData {
             content,
